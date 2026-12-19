@@ -10,7 +10,6 @@ use File::Copy 'copy';
 use File::Spec;
 use List::Util qw(max);
 use Scalar::Util qw(looks_like_number);
-use POSIX qw(isfinite);
 use status_bar;
 use Mouse;
 use MouseX::Params::Validate;
@@ -3083,20 +3082,7 @@ sub modelfit_analyze
     # Collect the drops. The $i is needed since the prepared
     # models are not indexed by parameters and covariate
     # combination
-    my $base_ofv;
-    if ( defined $self -> base_criteria_values and
-        defined $self -> base_criteria_values -> {'ofv'}) {
-        $base_ofv = $self -> base_criteria_values -> {'ofv'};
-    } else {
-        if (defined $self -> models->[$model_number-1]->outputs() and
-            defined $self -> models->[$model_number-1]->outputs()->[0] and
-            $self -> models->[$model_number-1]->outputs()->[0]-> have_output()){
-            $base_ofv = $self -> models->[$model_number-1] ->
-            outputs -> [0] -> get_single_value(attribute=> 'ofv'); #if we have run a start_model we do not want to use this, make sure base_criteria_values is defined if start_model has been run
-        }
-    }
-    croak("SCM base OFV is missing, non-numeric or non-finite")
-        unless _finite_number($base_ofv);
+    my $base_ofv = _base_ofv($self, $self->search_direction, $model_number);
     my $i = 0;
 
     foreach my $parameter ( sort keys %{$self -> relations()} ) {
@@ -3500,33 +3486,58 @@ sub should_add_mdv
 
 sub _finite_number
 {
+    # Portable to Perl 5.10.1 (POSIX::isfinite needs 5.22). The regex catches
+    # inf/nan spellings that older Perls may numify to 0 instead of Inf/NaN.
     my $value = shift;
-    return defined $value && !ref($value) && looks_like_number($value) && isfinite($value);
+    return 0 unless defined $value && !ref($value) && looks_like_number($value);
+    return 0 if $value =~ /^\s*[-+]?(?:inf|nan)/i;
+    return $value == $value && abs($value) != 9**9**9;
+}
+
+sub _base_ofv
+{
+    my ($self, $direction, $model_number) = @_;
+    my $base_ofv;
+    if ( defined $self -> base_criteria_values and
+        defined $self -> base_criteria_values -> {'ofv'} ) {
+        $base_ofv = $self -> base_criteria_values -> {'ofv'};
+    } elsif ( $direction eq 'backward' ) {
+        croak("Backward search needs a 'base' OFV estimate" );
+    } else {
+        #do not want to use this ofv if have run a start_model, make sure base_criteria_values already defined
+        my $model = $self -> models -> [$model_number-1];
+        my $output = defined $model -> outputs ? $model -> outputs -> [0] : undef;
+        croak("OFV estimates not available from model" . $model -> full_name )
+            unless defined $output and $output -> have_output;
+        $base_ofv = $output -> get_single_value(attribute=> 'ofv');
+    }
+    croak("SCM base OFV is missing, non-numeric or non-finite")
+        unless _finite_number($base_ofv);
+    return $base_ofv;
 }
 
 sub _candidate_values
 {
     my ($model, $only_successful) = @_;
-    return (undef, undef, 'missing output')
+    return (undef, 'missing output')
         unless defined $model->outputs and defined $model->outputs->[0]
             and $model->outputs->[0]->have_output;
 
     my $output = $model->outputs->[0];
     my $ofv = $output->get_single_value(attribute => 'ofv');
     my $successful = $output->get_single_value(attribute => 'minimization_successful');
-    return ($ofv, $successful, 'missing, non-numeric or non-finite OFV')
+    return ($ofv, 'missing, non-numeric or non-finite OFV')
         unless _finite_number($ofv);
-    return ($ofv, $successful, 'missing or invalid minimisation status')
+    return ($ofv, 'missing or invalid minimisation status')
         unless _finite_number($successful);
-    return ($ofv, $successful, 'unsuccessful minimisation')
+    return ($ofv, 'unsuccessful minimisation')
         if $only_successful and $successful != 1;
-    return ($ofv, $successful, undef);
+    return ($ofv, undef);
 }
 
 sub _check_backward_candidates
 {
-    my ($direction, $relations, $failures, $logfile) = @_;
-    return unless $direction eq 'backward';
+    my ($relations, $failures) = @_;
     my @failed;
     for (my $i = 0; $i < @{$failures}; $i++) {
         next unless defined $failures->[$i];
@@ -3535,12 +3546,8 @@ sub _check_backward_candidates
             ': ' . $failures->[$i];
     }
     return unless @failed;
-    my $message = "Incomplete backward search; removal models cannot be evaluated: " .
+    return "Incomplete backward search; removal models cannot be evaluated: " .
         join('; ', @failed);
-    open(my $log, '>>', $logfile) or croak("Cannot open $logfile: $!");
-    print $log "$message\n";
-    close($log) or croak("Cannot close $logfile: $!");
-    croak($message);
 }
 
 sub gof_ofv
@@ -3549,35 +3556,14 @@ sub gof_ofv
 
     my ( $direction, $basic_model, $model_number, $ofv_ch_ref ) = @_;
     my @ofv_changes = @{$ofv_ch_ref};
-    my $base_ofv;
-    if ( defined $self -> base_criteria_values and
-        defined $self -> base_criteria_values -> {'ofv'} ) {
-        $base_ofv = $self -> base_criteria_values -> {'ofv'};
-    } elsif ( $direction eq 'backward' ) {
-        croak("Backward search needs a 'base' OFV estimate" );
-    } else {
-        if ( defined $self -> models -> [$model_number-1] -> outputs and
-            defined $self -> models -> [$model_number-1] -> outputs -> [0] and
-            $self -> models -> [$model_number-1] -> outputs -> [0] -> have_output and
-            defined $self -> models -> [$model_number-1] -> outputs -> [0] ->
-            get_single_value(attribute=> 'ofv') ) {
-            $base_ofv = $self -> models -> [$model_number-1] -> outputs -> [0] ->
-            get_single_value(attribute=> 'ofv');
-            #do not want to use this ofv if have run a start_model, make sure base_criteria_values already defined
-        } else {
-            croak("OFV estimates not available from model" .
-                $self -> models -> [$model_number-1] -> full_name );
-        }
-    }
-    croak("SCM base OFV is missing, non-numeric or non-finite")
-        unless _finite_number($base_ofv);
+    my $base_ofv = _base_ofv($self, $direction, $model_number);
 
     my @models = @{$self -> prepared_models -> [$model_number-1]{'own'}};
     my @ofvs;
     my @failures;
     my $ofvname = 'OFV';
     foreach my $model ( @models ) {
-        my ($ofv, $successful, $failure) = _candidate_values($model, $self->only_successful);
+        my ($ofv, $failure) = _candidate_values($model, $self->only_successful);
         push @ofvs, $ofv;
         push @failures, $failure;
     }
@@ -3650,9 +3636,11 @@ sub gof_ofv
         push( @log_texts, $log_text."\n" );
     }
     print LOG "\n";
+    my $msg = $direction eq 'backward' ?
+        _check_backward_candidates(\@step_relations, \@failures) : undef;
+    print LOG "$msg\n" if $msg;
     close ( LOG );
-    _check_backward_candidates($direction, \@step_relations, \@failures,
-        $self->logfile->[$model_number-1]);
+    croak $msg if $msg;
 
     my ( %sign, %l_text );
     for ( my $i = 0; $i <= $#models; $i++ ) {
@@ -3697,35 +3685,14 @@ sub gof_pval
 
     my ( $direction, $basic_model, $model_number, $ofv_ch_ref ) = @_;
     my $pval = $self -> p_value();
-    my $base_ofv;
+    my $base_ofv = _base_ofv($self, $direction, $model_number);
     my $ofvname = 'OFV';
-    if ( defined $self -> base_criteria_values and
-        defined $self -> base_criteria_values -> {'ofv'} ) {
-        $base_ofv = $self -> base_criteria_values -> {'ofv'};
-    } elsif ( $direction eq 'backward' ) {
-        croak("Backward search needs a 'base' OFV estimate" );
-    } else {
-        if ( defined $self -> models -> [$model_number-1]->outputs() and
-            defined $self -> models -> [$model_number-1]->outputs()->[0] and
-            $self -> models -> [$model_number-1]->outputs()->[0]-> have_output() and
-            defined $self -> models -> [$model_number-1] -> outputs -> [0] ->
-            get_single_value(attribute=> 'ofv') ) {
-            $base_ofv = $self -> models -> [$model_number-1] -> outputs -> [0] ->
-            get_single_value(attribute=> 'ofv');
-            #do not want to use this ofv if have run a start_model, make sure base_criteria_values already defined
-        } else {
-            croak("OFV estimates not available from model" .
-                $self -> models -> [$model_number-1] -> full_name );
-        }
-    }
-    croak("SCM base OFV is missing, non-numeric or non-finite")
-        unless _finite_number($base_ofv);
 
     my @models = @{$self -> prepared_models -> [$model_number-1]{'own'}};
     my @ofvs;
     my @failures;
     foreach my $model ( @models ) {
-        my ($ofv, $successful, $failure) = _candidate_values($model, $self->only_successful);
+        my ($ofv, $failure) = _candidate_values($model, $self->only_successful);
         push @ofvs, $ofv;
         push @failures, $failure;
     }
@@ -3844,7 +3811,7 @@ sub gof_pval
         # Significant ?
         if( not $failed and (($change eq '-inf') or
             ($change ne 'inf'
-                    and defined $ofvs[$i] and $test_val > $change
+                    and $test_val > $change
                     and (($direction eq 'forward' and $p_values[$i] <= $pval) or
                     ($direction eq 'backward' and $p_values[$i] >= $pval))))
         ){
@@ -3898,9 +3865,11 @@ sub gof_pval
         push( @log_texts, $log_text."\n" );
     }
     print LOG "\n";
+    my $msg = $direction eq 'backward' ?
+        _check_backward_candidates(\@step_relations, \@failures) : undef;
+    print LOG "$msg\n" if $msg;
     close ( LOG );
-    _check_backward_candidates($direction, \@step_relations, \@failures,
-        $self->logfile->[$model_number-1]);
+    croak $msg if $msg;
 
     my ( %sign, %l_text );
     for ( my $i = 0; $i <= $#models; $i++ ) {

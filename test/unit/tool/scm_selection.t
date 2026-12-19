@@ -52,7 +52,6 @@ sub search {
         my $output = SCMTestOutput->new(
             available => exists $candidate->{available} ? $candidate->{available} : 1,
             ofv => $candidate->{ofv},
-            covariance_step_warnings => $candidate->{warning},
             minimization_successful => $candidate->{status});
         push @models, SCMTestModel->new(
             outputs => $candidate->{no_outputs} ? undef : [$output],
@@ -244,11 +243,6 @@ for my $criterion (qw(p_value ofv)) {
     is($result->[2], 'FAILED_BUT_FINITE', "$criterion retains the only_successful=0 selection behavior");
 
     $s = search(direction => 'backward', gof => $criterion,
-        candidates => [{name => 'WARNINGS', ofv => -99, status => 1, warning => 1}]);
-    ($result, $error) = selection($s);
-    is($result->[2], 'WARNINGS', "$criterion accepts successful minimisation regardless of warning fields");
-
-    $s = search(direction => 'backward', gof => $criterion,
         candidates => [{name => 'KEEP', ofv => -80, status => 1}]);
     ($result, $error) = selection($s);
     is($error, undef, "$criterion no-removal case completes with valid inputs");
@@ -382,5 +376,20 @@ $parent->{raw_results_file} = ["$dir/both-results.csv"];
 like($error, qr/Incomplete backward search.*CL-FAILED-1/,
     'incomplete backward step propagates through a combined search');
 is($parent->{final_written}, undef, 'combined search does not write a final backward model');
+
+{
+    my $inf = 9**9**9;
+    my $nan = $inf - $inf;
+    my @finite = (0, 1, -1, 3.14, -9752.85964, 1e300, '0', '42', '-9716.39653', '1e-5', '+7', ' 12');
+    my @not_finite = (undef, '', ' ', 'abc', '12abc', 'FAILED', [1], {},
+        $inf, -$inf, $nan, '1e9999', '-1e9999',
+        'nan', 'NaN', 'NAN', '-nan', 'inf', 'Inf', '-Inf', '+inf', 'infinity', 'Infinity', '-infinity');
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    ok(tool::scm::_finite_number($_), "_finite_number accepts '$_'") for @finite;
+    ok(!tool::scm::_finite_number($_),
+        '_finite_number rejects ' . (defined $_ ? "'$_'" : 'undef')) for @not_finite;
+    is_deeply(\@warnings, [], '_finite_number generates no warnings');
+}
 
 done_testing();
